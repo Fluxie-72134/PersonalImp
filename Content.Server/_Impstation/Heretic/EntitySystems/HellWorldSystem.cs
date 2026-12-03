@@ -5,6 +5,8 @@ using Content.Server.Cloning;
 using Content.Server.EUI;
 using Content.Server.Humanoid;
 using Content.Shared._Impstation.Heretic.Components;
+using Content.Shared._Impstation.Heretic.EntitySystems;
+using Content.Shared._MACRO.Body.Components;
 using Content.Shared.Cloning;
 using Content.Shared.Examine;
 using Content.Shared.Eye.Blinding.Components;
@@ -15,10 +17,13 @@ using Content.Shared.Heretic.Prototypes;
 using Content.Shared.Humanoid;
 using Content.Shared.Mind;
 using Content.Shared.Mind.Components;
+using Content.Shared.Tag;
 using Robust.Server.GameObjects;
 using Robust.Shared.Audio;
 using Robust.Shared.EntitySerialization;
 using Robust.Shared.EntitySerialization.Systems;
+using Robust.Shared.Physics;
+using Robust.Shared.Physics.Systems;
 using Robust.Shared.Player;
 using Robust.Shared.Prototypes;
 using Robust.Shared.Random;
@@ -34,7 +39,7 @@ namespace Content.Server._Impstation.Heretic.EntitySystems;
 /// <summary>
 /// Handles moving people in and out of hell during heretic sacrifices, as well as adding sacrifice debuffs
 /// </summary>
-public sealed class HellWorldSystem : EntitySystem
+public sealed class HellWorldSystem : SharedHellWorldSystem
 {
 
     [Dependency] private readonly BlindableSystem _blind = default!;
@@ -45,16 +50,30 @@ public sealed class HellWorldSystem : EntitySystem
     [Dependency] private readonly IRobustRandom _random = default!;
     [Dependency] private readonly IPrototypeManager _prototypeManager = default!;
     [Dependency] private readonly MapLoaderSystem _mapLoader = default!;
+    [Dependency] private readonly SharedPhysicsSystem _physics = default!;
     [Dependency] private readonly SharedMapSystem _map = default!;
     [Dependency] private readonly SharedMindSystem _mind = default!;
     [Dependency] private readonly SharedTransformSystem _xform = default!;
-    [Dependency] private readonly CloningSystem _cloning = default!;
     [Dependency] private readonly TransformSystem _transform = default!;
+    [Dependency] private readonly CloningSystem _cloning = default!;
     [Dependency] private readonly AntagSelectionSystem _antag = default!;
     [Dependency] private readonly GibbingSystem _gibbing = default!;
 
     private readonly ResPath _mapPath = new("Maps/_Impstation/Nonstations/InfiniteArchives.yml");
     private readonly ProtoId<CloningSettingsPrototype> _cloneSettings = "HellClone";
+
+    private readonly Dictionary<ProtoId<TagPrototype>, EntProtoId> _tagsToSouls = new()
+    {
+        {"Eyes", "SoulFragmentSight" },
+        {"Stomach", "SoulFragmentHunger" },
+        {"Brain", "SoulFragmentDreams" },
+        {"Lungs", "SoulFragmentBreath" },
+        {"Kidneys", "SoulFragmentStone" },
+        {"Liver", "SoulFragmentLife" },
+        {"Heart", "SoulFragmentHeart" }
+    };
+
+    private readonly float _organReplaceChance = 0.5f;
 
     public override void Initialize()
     {
@@ -96,12 +115,63 @@ public sealed class HellWorldSystem : EntitySystem
     /// </summary>
     private void BeforeSend(Entity<InHellComponent> uid, ref HereticBeforeHellEvent args)
     {
+        //THE SOUL SPAWNING CODE IS A LITTLE SCARY SO IM SPLITTING IT INTO MULTIPLE STEPS.
+        //STEP ONE: ORGANS
         //spawn a clone of the victim
         _cloning.TryCloning(uid, _transform.GetMapCoordinates(uid), uid.Comp.CloneSettings, out var clone);
 
-        //gib clone to get matching organs.
-        if (clone != null)
-            _gibbing.Gib(clone.Value);
+        //gib clone to get matching organs. some might be deleted later.
+        if (clone == null)
+        {
+            return;
+        }
+        //get a list of all those organs
+        var organs = _gibbing.Gib(clone.Value);
+        var missingTags = _tagsToSouls.Keys.ToList();
+        Dictionary<ProtoId<TagPrototype>, EntityUid> tagsToOrgans = new();
+
+        //for each organ spawned,
+        foreach (EntityUid organ in organs)
+        {
+            //get its tags,
+            var tags = TryComp<TagComponent>(organ, out var tagComp);
+            if (tagComp != null)
+            {
+                //and remove those tags from the list of missing tags.
+                foreach (var organTag in tagComp.Tags)
+                {
+                    missingTags.Remove(organTag);
+                    if (_tagsToSouls.Keys.Contains(organTag)) //only do this for the organ tags
+                    {
+                        tagsToOrgans.Add(organTag, organ); //save which organ does which for step 3
+                    }
+                }
+            }
+
+        }
+
+        //STEP TWO: MISSING SOUL PARTS
+        //spawn soul parts for all the missing tags.
+        foreach (var tag in missingTags)
+        {
+            _tagsToSouls.TryGetValue(tag, out var partToSpawn);
+            var partEnt = Spawn(partToSpawn, _xform.GetMapCoordinates(uid));
+            FlingDroppedEntity(partEnt);
+        }
+
+        //STEP THREE: ORGAN REPLACEMENT
+        //randomly replace some organs with their corresponding soul parts
+        foreach (var tag in tagsToOrgans.Keys)
+        {
+            if (_random.Prob(_organReplaceChance))
+            {
+                tagsToOrgans.TryGetValue(tag, out var organToReplace);
+                _tagsToSouls.TryGetValue(tag, out var partToSpawn);
+                EntityManager.DeleteEntity(organToReplace);
+                var partEnt = Spawn(partToSpawn, _xform.GetMapCoordinates(uid));
+                FlingDroppedEntity(partEnt);
+            }
+        }
 
         //set original body to put the mind back in later
         uid.Comp.OriginalBody = uid;
